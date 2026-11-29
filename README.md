@@ -212,6 +212,27 @@ and note that a rebuild of `processed/` can only use raw files that are still th
 If your `processed/` predates the 24-bit change it will be flagged as 16-bit and
 nothing will be cleaned until you rebuild it.
 
+## Trimming silence outside a sync
+
+`trim_silence` is a standalone version of the trim step for WAVs that didn't come
+through `sync.sh` (or for re-trimming a folder by hand). It finds where the final
+stretch of silence starts and stream-copies the audio up to that point, so nothing
+is re-encoded: bit depth, sample rate and channels are kept, along with BWF
+metadata and the file's modification time. Files that are silent all the way
+through, or that don't end in silence, are left alone.
+
+```sh
+./trim_silence ~/audio                         # ~/audio/*.wav -> ~/audio/trimmed/
+./trim_silence ~/Music/Mixer/raw -r --dry-run  # report what would be cut
+./trim_silence ~/Music/Mixer/raw -r --in-place # overwrite originals
+```
+
+Options: `--in-place`, `--out-dir <name>`, `-r`/`--recursive`, `--dry-run`,
+`--threshold <dB>` (default `-50dB`) and `--min-duration <sec>` (default `0.1`).
+Unlike the sync step it cuts right at the last sound and keeps no tail, so it's
+more aggressive than `SILENCE_MIN`/`TRIM_KEEP` above. Running it with `--in-place`
+on `raw/` means `raw/` is no longer an untouched copy of the card.
+
 ## Testing without a recorder
 
 `make-test-data.sh` generates a fake card with a couple of sessions (stereo pairs,

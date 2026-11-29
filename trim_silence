@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+#
+# Trim trailing silence from .wav files using ffmpeg.
+#
+# Finds where the final stretch of silence begins (silencedetect, streamed, so
+# memory use stays flat even on multi-hour files), then stream-copies the audio
+# up to that point. Nothing is re-encoded: bit depth, sample rate, channel count
+# and audio before the cut are bit-identical to the original. BWF (bext) metadata
+# and the file's modification time are carried over.
+#
+# Usage:
+#   trim_silence [directory] [options]
+#
+# Options:
+#   --in-place            Overwrite original files instead of writing to an output dir
+#   --out-dir <dir>       Output directory name for trimmed files (default: "trimmed")
+#   -r, --recursive       Process .wav files in all subdirectories too
+#   --threshold <dB>      Silence threshold, e.g. -50dB (default: -50dB)
+#   --min-duration <sec>  Minimum silence duration to trim, in seconds (default: 0.1)
+#   --dry-run             Report what would be trimmed without writing anything
+#
+# Files that are silent all the way through are skipped (left untouched) rather
+# than trimmed to nothing. Files with no trailing silence are left alone.
+#
+# Examples:
+#   trim_silence                              # ./*.wav -> ./trimmed/
+#   trim_silence ~/audio                      # ~/audio/*.wav -> ~/audio/trimmed/
+#   trim_silence ~/Music/Mixer/raw -r --in-place
+#   trim_silence ~/Music/Mixer -r --dry-run
+
+set -euo pipefail
+
+dir="."
+out_dir_name="trimmed"
+threshold="-50dB"
+min_duration="0.1"
+in_place=false
+recursive=false
+dry_run=false
+
+# First positional arg (if not an option) is the directory.
+if [[ $# -gt 0 && "$1" != -* ]]; then
+  dir="$1"
+  shift
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --in-place)      in_place=true; shift ;;
+    --out-dir)       out_dir_name="$2"; shift 2 ;;
+    -r|--recursive)  recursive=true; shift ;;
+    --threshold)     threshold="$2"; shift 2 ;;
+    --min-duration)  min_duration="$2"; shift 2 ;;
+    --dry-run)       dry_run=true; shift ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
+  esac
+done
+
+for tool in ffmpeg ffprobe; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "$tool not found. Install it with: brew install ffmpeg" >&2
+    exit 1
+  fi
+done
+
+dir="${dir%/}"
+if [[ ! -d "$dir" ]]; then
+  echo "Directory not found: $dir" >&2
+  exit 1
+fi
+
+out_dir="$dir/$out_dir_name"
+depth=(-maxdepth 1)
+[[ "$recursive" == true ]] && depth=()
+
+file_size() { wc -c < "$1" | tr -d ' '; }
+
+# Prints the timestamp (seconds) where trailing silence begins, or nothing if the
+# file doesn't end in silence.
+trailing_silence_start() {
+  local f="$1" dur last start end len
+  dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$f")
+  last=$(ffmpeg -nostdin -hide_banner -i "$f" \
+           -af "silencedetect=noise=${threshold}:d=${min_duration}" -f null - 2>&1 \
+         | grep -E 'silence_(start|end)' | tail -n 1 || true)
+  if [[ "$last" == *silence_start* ]]; then
+    # Silence began and never ended before EOF.
+    sed -E 's/.*silence_start: ([0-9.]+).*/\1/' <<<"$last"
+  elif [[ "$last" == *silence_end* ]]; then
+    # Some ffmpeg versions close the final silence at EOF.
+    end=$(sed -E 's/.*silence_end: ([0-9.]+).*/\1/' <<<"$last")
+    len=$(sed -E 's/.*silence_duration: ([0-9.]+).*/\1/' <<<"$last")
+    if awk -v e="$end" -v d="$dur" 'BEGIN { exit !(d - e < 0.05) }'; then
+      awk -v e="$end" -v l="$len" 'BEGIN { printf "%.6f\n", e - l }'
+    fi
+  fi
+}
+
+count=0; trimmed=0; saved=0
+
+while IFS= read -r -d '' f; do
+  count=$((count + 1))
+  rel="${f#"$dir"/}"
+
+  cut_at=$(trailing_silence_start "$f")
+  if [[ -z "$cut_at" ]]; then
+    echo "No trailing silence: $rel"
+    continue
+  fi
+  if awk -v t="$cut_at" 'BEGIN { exit !(t < 1.0) }'; then
+    echo "Skipped (silent throughout): $rel"
+    continue
+  fi
+
+  if [[ "$dry_run" == true ]]; then
+    echo "Would trim at ${cut_at}s: $rel"
+    continue
+  fi
+
+  if [[ "$in_place" == true ]]; then
+    out="$f.trimming.tmp.wav"
+  else
+    out="$out_dir/$rel"
+    mkdir -p "$(dirname "$out")"
+  fi
+
+  if ffmpeg -nostdin -y -loglevel error -i "$f" -t "$cut_at" \
+       -map_metadata 0 -write_bext 1 -c copy "$out"; then
+    before=$(file_size "$f"); after=$(file_size "$out")
+    touch -r "$f" "$out"
+    if [[ "$in_place" == true ]]; then
+      if (( after >= before )); then
+        rm -f "$out"; echo "No change: $rel"; continue
+      fi
+      mv "$out" "$f"
+    fi
+    trimmed=$((trimmed + 1)); saved=$((saved + before - after))
+    echo "Trimmed at ${cut_at}s: $rel ($(( (before - after) / 1048576 )) MB)"
+  else
+    rm -f "$out"
+    echo "Failed: $rel" >&2
+  fi
+done < <(find "$dir" ${depth[@]+"${depth[@]}"} -type f -iname '*.wav' \
+           ! -name '*.trimming.tmp.wav' ! -path "$out_dir/*" -print0 | sort -z)
+
+if [[ $count -eq 0 ]]; then
+  echo "No .wav files found in $dir"
+else
+  echo "Done: $trimmed of $count files trimmed, $(( saved / 1048576 )) MB saved."
+fi
