@@ -52,8 +52,9 @@ removes raw files only after proving the processed copy lost nothing.
 
 Track numbers in the `_TRnn.wav` suffix decide the pairing: odd = left channel,
 even = right channel, merged as `<prefix>_TRnn-mm.wav`. The card is expected at
-`/Volumes/Tascam/MTR`; change `SOURCE` in `sync.sh` (and `menubar.py`) for a
-different volume name, or pass `--source`.
+`/Volumes/Tascam/MTR` or `/Volumes/TASCAM_M/MTR` (whichever is mounted); change
+`SOURCE` in `sync.sh` (and `SOURCE_CANDIDATES` in `menubar.py`) for a different
+volume name, or pass `--source`.
 
 ## Requirements
 
@@ -69,7 +70,7 @@ different volume name, or pass `--source`.
 ## Usage
 
 ```bash
-./sync.sh                              # card at /Volumes/Tascam/MTR → ~/Music/Mixer
+./sync.sh                              # card at /Volumes/Tascam/MTR or /Volumes/TASCAM_M/MTR → ~/Music/Mixer
 ./sync.sh --source /path/to/MTR        # different source folder
 ./sync.sh --dest ~/Audio/Mixer         # different destination
 ./sync.sh --no-trim                    # skip trimming trailing silence
@@ -122,7 +123,7 @@ Logs: `~/Library/Logs/mixer-sync-menubar.log` (app) and
 | Where | Setting | Default |
 |---|---|---|
 | `sync.sh` | `DEST` | `~/Music/Mixer` |
-| `sync.sh` | `SOURCE` | `/Volumes/Tascam/MTR` |
+| `sync.sh` | `SOURCE` | `/Volumes/Tascam/MTR`, else `/Volumes/TASCAM_M/MTR` |
 | `sync.sh` | `PEAK_TARGET` | `-1` (dBFS) |
 | `sync.sh` | `NORMALIZE_FLOOR` | `-60` (dBFS) — quieter files aren't normalized |
 | `sync.sh` | `AUDIO_CODEC` | `pcm_s24le` — output format of merged/normalized files |
