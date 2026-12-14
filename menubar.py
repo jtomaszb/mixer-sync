@@ -158,6 +158,9 @@ class MixerSync(rumps.App):
     def clean_raw(self, _):
         if self.running:
             return
+        if not (DEST / "raw").is_dir() or not (DEST / "processed").is_dir():
+            notify("Mixer Sync", "No raw/ and processed/ folders to clean yet")
+            return
         self.set_busy(True)
         self.status.title = "Verifying raw files…"
         threading.Thread(target=self.run_clean, daemon=True).start()
