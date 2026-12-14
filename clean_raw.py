@@ -261,6 +261,9 @@ def main():
     act.add_argument("--delete", action="store_true", help="permanently delete verified raw files")
     act.add_argument("--trash", action="store_true", help="move verified raw files to the Trash instead")
     ap.add_argument("--yes", action="store_true", help="don't ask for confirmation")
+    ap.add_argument("--stdin-confirm", action="store_true",
+                    help="ask for confirmation on stdin even when it isn't a terminal (for wrappers "
+                         "such as the menubar app, which answer 'yes' or 'no' after the summary)")
     ap.add_argument("--session", action="append", default=[], metavar="NAME",
                     help="only consider this session folder (repeatable)")
     ap.add_argument("-j", "--jobs", type=int, default=2, help="files to verify in parallel (default: 2)")
@@ -308,7 +311,7 @@ def main():
     for o in orphans:
         print(f"\033[1;33m!\033[0m kept (sync.sh doesn't process it, e.g. an even track with no odd partner): "
               f"{o.relative_to(raw_dir)}")
-    print(f"\nVerified: {len(verified)} file(s), {sum(len(i.raws) for i in verified)} raw track(s), {human(free)} can be freed")
+    print(f"\nVerified: {len(verified)} file(s), {sum(len(i.raws) for i in verified)} raw track(s), {human(free)} can be freed", flush=True)
     print(f"Kept:     {len(kept)} processed file(s) not verified, {len(orphans)} unprocessed raw track(s)")
 
     if not (args.delete or args.trash):
@@ -320,9 +323,12 @@ def main():
 
     verb = "Move to the Trash" if args.trash else "PERMANENTLY DELETE"
     if not args.yes:
-        if not sys.stdin.isatty():
+        if not (sys.stdin.isatty() or args.stdin_confirm):
             sys.exit("\nRefusing to continue without a terminal; pass --yes to confirm.")
-        reply = input(f"\n{verb} {sum(len(i.raws) for i in verified)} raw track(s) ({human(free)})? Type 'yes': ")
+        try:
+            reply = input(f"\n{verb} {sum(len(i.raws) for i in verified)} raw track(s) ({human(free)})? Type 'yes': ")
+        except EOFError:
+            reply = ""
         if reply.strip().lower() != "yes":
             sys.exit("Aborted, nothing changed.")
 

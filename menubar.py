@@ -6,6 +6,7 @@ Run with ./run-menubar.sh (uses the local .venv with rumps installed).
 
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -15,12 +16,18 @@ import rumps
 
 HERE = Path(__file__).resolve().parent
 SYNC = HERE / "sync.sh"
-SOURCE = Path("/Volumes/Tascam/MTR")
+CLEAN = HERE / "clean_raw.py"
+SOURCE_CANDIDATES = [Path("/Volumes/Tascam/MTR"), Path("/Volumes/TASCAM_M/MTR")]
+
+
+def find_source():
+    return next((p for p in SOURCE_CANDIDATES if p.is_dir()), SOURCE_CANDIDATES[0])
 DEST = Path.home() / "Music" / "Mixer"
 LOG = Path.home() / "Library" / "Logs" / "mixer-sync.log"
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 STEP = re.compile(r"^Step (\d): (.*)")
+CLEAN_RESULT = re.compile(r"Verified: (\d+) file\(s\), (\d+) raw track\(s\), (.+?) can be freed")
 CHECK_RESULT = re.compile(r"^Result: new=(\d+) bytes=(\d+) changed=(\d+)$")
 
 # GUI apps don't inherit the shell PATH; sync.sh needs ffmpeg and rsync from brew.
@@ -37,6 +44,48 @@ def human(n):
     return f"{n:.1f} TB"
 
 
+# Known failure signatures in the sync log, checked in order; the first match is shown in the
+# menu. Each entry is (regex, message); "{free}" is filled with the free space on ~/Music.
+DIAGNOSES = [
+    (re.compile(r"No space left on device|error code: -28|ENOSPC", re.I),
+     "Disk full: only {free} free. Free up space (or move old raw/processed audio), then sync again"),
+    (re.compile(r"Input/output error|Device not configured|Source not found|SD card", re.I),
+     "SD card unreadable or removed mid-sync. Re-insert it and sync again"),
+    (re.compile(r"Permission denied|Operation not permitted", re.I),
+     "Permission denied. Give the app Full Disk Access / Removable Volumes access in System Settings"),
+    (re.compile(r"(ffmpeg|rsync|sox)[^\n]*(command not found|not installed|No such file)", re.I),
+     "A required tool (ffmpeg/rsync) is missing. Try: brew install ffmpeg rsync"),
+]
+
+
+# Cheap pre-filter so the full run output isn't kept in memory, only lines that might matter.
+DIAGNOSE_HINT = re.compile("|".join(p.pattern for p, _ in DIAGNOSES), re.I)
+
+
+def free_space():
+    try:
+        return human(shutil.disk_usage(DEST.parent if DEST.parent.exists() else Path.home()).free)
+    except OSError:
+        return "little space"
+
+
+def diagnose(lines):
+    """Return a one-line explanation for the first known failure found in `lines`, or None."""
+    text = "\n".join(lines)
+    for pattern, message in DIAGNOSES:
+        if pattern.search(text):
+            return message.format(free=free_space())
+    return None
+
+
+def confirm(title, message, ok_label):
+    """Modal Yes/No dialog via osascript (safe from a worker thread). True if confirmed."""
+    esc = lambda t: t.replace("\\", "\\\\").replace('"', '\\"')
+    script = (f'display dialog "{esc(message)}" with title "{esc(title)}" '
+              f'buttons {{"Cancel", "{esc(ok_label)}"}} default button "Cancel" with icon caution')
+    return subprocess.run(["osascript", "-e", script], capture_output=True).returncode == 0
+
+
 def notify(title, message):
     # osascript works without an app bundle, unlike rumps.notification on recent macOS.
     esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
@@ -48,18 +97,29 @@ class MixerSync(rumps.App):
     def __init__(self):
         super().__init__("Mixer Sync", title=IDLE, quit_button="Quit")
         self.status = rumps.MenuItem("Idle")
+        self.diagnosis = rumps.MenuItem("")
         self.sync_item = rumps.MenuItem("Sync now", callback=self.sync_now)
         self.check_item = rumps.MenuItem("Check SD card for new files", callback=self.check_card)
+        self.clean_item = rumps.MenuItem("Clean raw files…", callback=self.clean_raw)
         self.menu = [
             self.sync_item,
             self.check_item,
+            self.clean_item,
             self.status,
+            self.diagnosis,
             None,
             rumps.MenuItem("Open processed folder", callback=lambda _: self.open(DEST / "processed")),
             rumps.MenuItem("Open raw folder", callback=lambda _: self.open(DEST / "raw")),
             rumps.MenuItem("Show last log", callback=lambda _: self.open(LOG)),
         ]
         self.running = False
+        self.show_diagnosis(None)
+
+    def show_diagnosis(self, text):
+        """Show the diagnosis line only when there is one; hide it otherwise."""
+        if text:
+            self.diagnosis.title = f"Diagnosis: {text}"[:120]
+        self.diagnosis._menuitem.setHidden_(not text)
 
     @staticmethod
     def open(path):
@@ -68,7 +128,7 @@ class MixerSync(rumps.App):
     def sync_now(self, _):
         if self.running:
             return
-        if not SOURCE.is_dir():
+        if not find_source().is_dir():
             notify("Mixer Sync", "SD card not found — is it plugged in?")
             self.status.title = "SD card not found"
             return
@@ -82,17 +142,89 @@ class MixerSync(rumps.App):
         self.title = BUSY if busy else IDLE
         self.sync_item.set_callback(None if busy else self.sync_now)
         self.check_item.set_callback(None if busy else self.check_card)
+        self.clean_item.set_callback(None if busy else self.clean_raw)
 
     def check_card(self, _):
         if self.running:
             return
-        if not SOURCE.is_dir():
+        if not find_source().is_dir():
             notify("Mixer Sync", "SD card not found — is it plugged in?")
             self.status.title = "SD card not found"
             return
         self.set_busy(True)
         self.status.title = "Checking card…"
         threading.Thread(target=self.run_check, daemon=True).start()
+
+    def clean_raw(self, _):
+        if self.running:
+            return
+        if not (DEST / "raw").is_dir() or not (DEST / "processed").is_dir():
+            notify("Mixer Sync", "No raw/ and processed/ folders to clean yet")
+            return
+        self.set_busy(True)
+        self.status.title = "Verifying raw files…"
+        threading.Thread(target=self.run_clean, daemon=True).start()
+
+    def run_clean(self):
+        """Run clean_raw.py once: it verifies, we ask, and it deletes only what it verified."""
+        pending = self.title == PENDING
+        error, summary = None, None
+        try:
+            with subprocess.Popen(
+                [str(CLEAN), "-j", "4", "--delete", "--stdin-confirm"], text=True,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env={**ENV, "PYTHONUNBUFFERED": "1"},
+            ) as proc:
+                answered = False
+                for raw in proc.stdout:
+                    line = ANSI.sub("", raw).strip()
+                    m = CLEAN_RESULT.search(line)
+                    if m and not answered:
+                        answered = True
+                        files, tracks, size = m.groups()
+                        if tracks == "0":  # nothing verified: the script exits by itself
+                            proc.stdin.write("no\n")
+                            proc.stdin.close()
+                            answered, summary = False, None
+                            continue
+                        summary = (tracks, size)
+                        self.status.title = f"Waiting for confirmation ({size})"
+                        ok = confirm("Clean raw files",
+                                     f"{tracks} raw tracks ({size}) are verified as fully represented "
+                                     "in processed/ and will be permanently deleted. processed/ "
+                                     "becomes the only copy, so make sure it is backed up. Files that "
+                                     "fail verification are kept.", "Delete")
+                        proc.stdin.write("yes\n" if ok else "no\n")
+                        proc.stdin.close()
+                        self.status.title = "Deleting verified raw files…" if ok else "Clean cancelled"
+                        if not ok:
+                            summary = None
+                    elif not answered:
+                        prog = re.search(r"\[(\d+)/(\d+)\]", line)
+                        if prog:
+                            self.status.title = f"Verifying raw files ({prog.group(1)}/{prog.group(2)})…"
+                err = proc.stderr.read().strip()
+                code = proc.wait()
+            if not answered and code == 0:
+                self.status.title = "No raw files to clean"
+                notify("Mixer Sync", "No raw files are verified as safely cleanable")
+            elif code != 0 and answered and summary is not None:
+                error = (err.splitlines() or ["clean_raw.py failed"])[-1]
+            elif code != 0 and not answered:
+                error = (err.splitlines() or ["clean_raw.py failed"])[-1]
+            elif summary:
+                tracks, size = summary
+                notify("Mixer Sync", f"Removed {tracks} raw tracks, freed {size}")
+                self.status.title = f"Cleaned raw: freed {size} ({time.strftime('%H:%M')})"
+        except Exception as exc:  # clean_raw.py missing, ...
+            error = str(exc)
+        if error:
+            notify("Mixer Sync: clean failed", error)
+            self.status.title = "Clean failed"
+            self.show_diagnosis(diagnose([error]) or error)
+        self.set_busy(False)
+        if pending:
+            self.title = PENDING
 
     def run_check(self):
         """Run `sync.sh --check` (metadata only, a few seconds) and report what's unsynced."""
@@ -136,7 +268,7 @@ class MixerSync(rumps.App):
 
     def run_sync(self):
         LOG.parent.mkdir(parents=True, exist_ok=True)
-        tail = []
+        tail, problems = [], []
         try:
             with open(LOG, "w") as log, subprocess.Popen(
                 [str(SYNC)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -149,6 +281,8 @@ class MixerSync(rumps.App):
                     if line.strip():
                         tail.append(line.strip())
                         tail = tail[-30:]
+                        if DIAGNOSE_HINT.search(line) and len(problems) < 200:
+                            problems.append(line.strip())
                     m = STEP.match(line)
                     if m:
                         self.status.title = f"Step {m.group(1)}: {m.group(2)}"[:60]
@@ -166,9 +300,12 @@ class MixerSync(rumps.App):
                     parts.append(line.split("|")[0].strip())
             notify("Mixer Sync finished", " · ".join(parts) or "All done")
             self.status.title = "Last sync: OK"
+            self.show_diagnosis(None)
             self.sync_item.title = "Sync now"  # whatever the last check found has been copied
         else:
-            notify("Mixer Sync failed", tail[-1] if tail else f"exit {code}")
+            reason = diagnose(problems or tail)
+            self.show_diagnosis(reason or "unknown, see the log")
+            notify("Mixer Sync failed", reason or (tail[-1] if tail else f"exit {code}"))
             self.status.title = f"Last sync failed (exit {code})"
         self.set_busy(False)
         if self.sync_item.title != "Sync now":
@@ -177,5 +314,12 @@ class MixerSync(rumps.App):
             self.title = PENDING
 
 
+def hide_dock_icon():
+    """Run as a menu-bar-only (accessory) app: no Dock icon, no app-switcher entry."""
+    from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
+    NSApplication.sharedApplication().setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+
+
 if __name__ == "__main__":
+    hide_dock_icon()
     MixerSync().run()
