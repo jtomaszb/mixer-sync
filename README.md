@@ -52,8 +52,9 @@ removes raw files only after proving the processed copy lost nothing.
 
 Track numbers in the `_TRnn.wav` suffix decide the pairing: odd = left channel,
 even = right channel, merged as `<prefix>_TRnn-mm.wav`. The card is expected at
-`/Volumes/Tascam/MTR`; change `SOURCE` in `sync.sh` (and `menubar.py`) for a
-different volume name, or pass `--source`.
+`/Volumes/Tascam/MTR` or `/Volumes/TASCAM_M/MTR` (whichever is mounted); change
+`SOURCE` in `sync.sh` (and `SOURCE_CANDIDATES` in `menubar.py`) for a different
+volume name, or pass `--source`.
 
 ## Requirements
 
@@ -69,7 +70,7 @@ different volume name, or pass `--source`.
 ## Usage
 
 ```bash
-./sync.sh                              # card at /Volumes/Tascam/MTR → ~/Music/Mixer
+./sync.sh                              # card at /Volumes/Tascam/MTR or /Volumes/TASCAM_M/MTR → ~/Music/Mixer
 ./sync.sh --source /path/to/MTR        # different source folder
 ./sync.sh --dest ~/Audio/Mixer         # different destination
 ./sync.sh --no-trim                    # skip trimming trailing silence
@@ -91,7 +92,17 @@ settings; edit `sync.sh` to change the trim threshold there.) **Sync now** runs 
 to 🎚… with a live step status in the menu, and a notification reports the result.
 It checks the card is mounted first. **Check SD card for new files** reports what's
 on the card that hasn't been synced, without copying anything: the icon becomes 🎚●
-and the sync item reads "Sync now (3 new)" until you sync. The menu also opens the
+and the sync item reads "Sync now (3 new)" until you sync. **Clean raw files…**
+runs [`clean_raw.py`](#cleaning-raw) once: it verifies the raw files against `processed/`,
+then asks for confirmation (Cancel is the default) showing how many tracks and how much
+space it found, and only then **permanently deletes** the verified ones (the Trash is
+on the same disk, so it wouldn't free space). Files that fail verification are kept.
+**Eject SD card** unmounts the card so it can be removed safely; it is greyed out while
+a sync, check or clean is running, and if another app is using the card it stays mounted
+and the menu says why.
+If a sync fails, a **Diagnosis** line appears in the menu with the likely cause (disk
+full, card removed, permissions, missing tools). The card can be mounted as
+`/Volumes/Tascam` or `/Volumes/TASCAM_M`. The menu also opens the
 `raw/` and `processed/` folders and the last sync log.
 
 ### Start at login / updating
@@ -122,7 +133,7 @@ Logs: `~/Library/Logs/mixer-sync-menubar.log` (app) and
 | Where | Setting | Default |
 |---|---|---|
 | `sync.sh` | `DEST` | `~/Music/Mixer` |
-| `sync.sh` | `SOURCE` | `/Volumes/Tascam/MTR` |
+| `sync.sh` | `SOURCE` | `/Volumes/Tascam/MTR`, else `/Volumes/TASCAM_M/MTR` |
 | `sync.sh` | `PEAK_TARGET` | `-1` (dBFS) |
 | `sync.sh` | `NORMALIZE_FLOOR` | `-60` (dBFS) — quieter files aren't normalized |
 | `sync.sh` | `AUDIO_CODEC` | `pcm_s24le` — output format of merged/normalized files |
@@ -211,6 +222,27 @@ Cleaning makes `processed/` the only copy of those recordings, so keep it backed
 and note that a rebuild of `processed/` can only use raw files that are still there.
 If your `processed/` predates the 24-bit change it will be flagged as 16-bit and
 nothing will be cleaned until you rebuild it.
+
+## Trimming silence outside a sync
+
+`trim_silence` is a standalone version of the trim step for WAVs that didn't come
+through `sync.sh` (or for re-trimming a folder by hand). It finds where the final
+stretch of silence starts and stream-copies the audio up to that point, so nothing
+is re-encoded: bit depth, sample rate and channels are kept, along with BWF
+metadata and the file's modification time. Files that are silent all the way
+through, or that don't end in silence, are left alone.
+
+```sh
+./trim_silence ~/audio                         # ~/audio/*.wav -> ~/audio/trimmed/
+./trim_silence ~/Music/Mixer/raw -r --dry-run  # report what would be cut
+./trim_silence ~/Music/Mixer/raw -r --in-place # overwrite originals
+```
+
+Options: `--in-place`, `--out-dir <name>`, `-r`/`--recursive`, `--dry-run`,
+`--threshold <dB>` (default `-50dB`) and `--min-duration <sec>` (default `0.1`).
+Unlike the sync step it cuts right at the last sound and keeps no tail, so it's
+more aggressive than `SILENCE_MIN`/`TRIM_KEEP` above. Running it with `--in-place`
+on `raw/` means `raw/` is no longer an untouched copy of the card.
 
 ## Testing without a recorder
 

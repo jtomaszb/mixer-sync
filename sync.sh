@@ -14,6 +14,7 @@ set -Eeuo pipefail
 
 DEST="${HOME}/Music/Mixer"
 SOURCE="/Volumes/Tascam/MTR"
+[[ -d "$SOURCE" ]] || { [[ -d "/Volumes/TASCAM_M/MTR" ]] && SOURCE="/Volumes/TASCAM_M/MTR"; }
 PEAK_TARGET="-1"            # dBFS
 NORMALIZE_FLOOR="-60"       # dBFS; files whose peak is below this are not normalized
                             # (near-silent/dead tracks: boosting them only amplifies noise)
