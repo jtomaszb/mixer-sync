@@ -47,7 +47,7 @@ fi
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --in-place)      in_place=true; shift ;;
-    --out-dir)       out_dir_name="$2"; shift 2 ;;
+    --out-dir)       out_dir_name="${2:-}"; shift $(( $# > 1 ? 2 : 1 )) ;;
     -r|--recursive)  recursive=true; shift ;;
     --threshold)     threshold="$2"; shift 2 ;;
     --min-duration)  min_duration="$2"; shift 2 ;;
@@ -55,6 +55,14 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
+
+# The output dir must be a plain name inside the source dir: a path such as "." would
+# make the output file the original itself, and ffmpeg would truncate it.
+case "$out_dir_name" in
+  ""|.|..|-*|*/*)
+    echo "--out-dir must be a folder name, not a path: '$out_dir_name'" >&2
+    exit 1 ;;
+esac
 
 for tool in ffmpeg ffprobe; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -122,6 +130,10 @@ while IFS= read -r -d '' f; do
   else
     out="$out_dir/$rel"
     mkdir -p "$(dirname "$out")"
+    if [[ "$out" -ef "$f" ]]; then  # e.g. the output dir is a symlink back to the source
+      echo "Refusing to overwrite the original: $rel" >&2
+      exit 1
+    fi
   fi
 
   if ffmpeg -nostdin -y -loglevel error -i "$f" -t "$cut_at" \
