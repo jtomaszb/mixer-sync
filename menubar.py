@@ -22,6 +22,13 @@ SOURCE_CANDIDATES = [Path("/Volumes/Tascam/MTR"), Path("/Volumes/TASCAM_M/MTR")]
 
 def find_source():
     return next((p for p in SOURCE_CANDIDATES if p.is_dir()), SOURCE_CANDIDATES[0])
+
+
+def find_volume():
+    """Mount point of the inserted card (even if it has no MTR folder), or None."""
+    return next((p.parent for p in SOURCE_CANDIDATES if p.parent.is_mount()), None)
+
+
 DEST = Path.home() / "Music" / "Mixer"
 LOG = Path.home() / "Library" / "Logs" / "mixer-sync.log"
 
@@ -29,6 +36,7 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 STEP = re.compile(r"^Step (\d): (.*)")
 CLEAN_RESULT = re.compile(r"Verified: (\d+) file\(s\), (\d+) raw track\(s\), (.+?) can be freed")
 CHECK_RESULT = re.compile(r"^Result: new=(\d+) bytes=(\d+) changed=(\d+)$")
+DISSENTER = re.compile(r"dissented by PID \d+ \((.+?)\)(?: Dissenter|$)")  # diskutil: volume in use
 
 # GUI apps don't inherit the shell PATH; sync.sh needs ffmpeg and rsync from brew.
 ENV = {**os.environ, "PATH": f"/opt/homebrew/bin:/usr/local/bin:{os.environ.get('PATH', '')}"}
@@ -101,10 +109,12 @@ class MixerSync(rumps.App):
         self.sync_item = rumps.MenuItem("Sync now", callback=self.sync_now)
         self.check_item = rumps.MenuItem("Check SD card for new files", callback=self.check_card)
         self.clean_item = rumps.MenuItem("Clean raw files…", callback=self.clean_raw)
+        self.eject_item = rumps.MenuItem("Eject SD card", callback=self.eject_card)
         self.menu = [
             self.sync_item,
             self.check_item,
             self.clean_item,
+            self.eject_item,
             self.status,
             self.diagnosis,
             None,
@@ -137,12 +147,13 @@ class MixerSync(rumps.App):
         threading.Thread(target=self.run_sync, daemon=True).start()
 
     def set_busy(self, busy):
-        """Grey out both actions (and show the busy icon) while a sync or check runs."""
+        """Grey out the actions (and show the busy icon) while one of them runs."""
         self.running = busy
         self.title = BUSY if busy else IDLE
         self.sync_item.set_callback(None if busy else self.sync_now)
         self.check_item.set_callback(None if busy else self.check_card)
         self.clean_item.set_callback(None if busy else self.clean_raw)
+        self.eject_item.set_callback(None if busy else self.eject_card)
 
     def check_card(self, _):
         if self.running:
@@ -164,6 +175,42 @@ class MixerSync(rumps.App):
         self.set_busy(True)
         self.status.title = "Verifying raw files…"
         threading.Thread(target=self.run_clean, daemon=True).start()
+
+    def eject_card(self, _):
+        if self.running:
+            return
+        volume = find_volume()
+        if not volume:
+            notify("Mixer Sync", "SD card not found — is it plugged in?")
+            self.status.title = "SD card not found"
+            return
+        self.set_busy(True)
+        self.status.title = "Ejecting SD card…"
+        threading.Thread(target=self.run_eject, args=(volume,), daemon=True).start()
+
+    def run_eject(self, volume):
+        """Eject the card with diskutil. Never forced: if a file is in use, it stays mounted."""
+        error = None
+        try:
+            p = subprocess.run(["/usr/sbin/diskutil", "eject", str(volume)], capture_output=True,
+                               text=True, stdin=subprocess.DEVNULL, timeout=120)
+            if p.returncode != 0:
+                error = " ".join((p.stderr.strip() or p.stdout.strip() or "eject failed").split())
+                blocker = DISSENTER.search(error)
+                if blocker:
+                    error = f"card in use by {Path(blocker.group(1)).name}. Close it and try again"
+        except Exception as exc:  # timeout, ...
+            error = str(exc)
+        if error:
+            notify("Mixer Sync: eject failed", error)
+            self.status.title = f"Eject failed: {error}"[:80]
+        else:
+            notify("Mixer Sync", "SD card ejected, safe to remove")
+            self.status.title = f"SD card ejected ({time.strftime('%H:%M')})"
+            self.sync_item.title = "Sync now"  # an earlier check's count was for this card
+        self.set_busy(False)
+        if self.sync_item.title != "Sync now":
+            self.title = PENDING  # still mounted, with files an earlier check found unsynced
 
     def run_clean(self):
         """Run clean_raw.py once: it verifies, we ask, and it deletes only what it verified."""

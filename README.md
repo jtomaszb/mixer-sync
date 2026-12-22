@@ -97,6 +97,9 @@ runs [`clean_raw.py`](#cleaning-raw) once: it verifies the raw files against `pr
 then asks for confirmation (Cancel is the default) showing how many tracks and how much
 space it found, and only then **permanently deletes** the verified ones (the Trash is
 on the same disk, so it wouldn't free space). Files that fail verification are kept.
+**Eject SD card** unmounts the card so it can be removed safely; it is greyed out while
+a sync, check or clean is running, and if another app is using the card it stays mounted
+and the menu says why.
 If a sync fails, a **Diagnosis** line appears in the menu with the likely cause (disk
 full, card removed, permissions, missing tools). The card can be mounted as
 `/Volumes/Tascam` or `/Volumes/TASCAM_M`. The menu also opens the
