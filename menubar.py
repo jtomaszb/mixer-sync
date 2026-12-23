@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -57,12 +58,13 @@ def human(n):
 DIAGNOSES = [
     (re.compile(r"No space left on device|error code: -28|ENOSPC", re.I),
      "Disk full: only {free} free. Free up space (or move old raw/processed audio), then sync again"),
-    (re.compile(r"Input/output error|Device not configured|Source not found|SD card", re.I),
-     "SD card unreadable or removed mid-sync. Re-insert it and sync again"),
+    (re.compile(r"Required tool not found|\b(ffmpeg|ffprobe|rsync)(: command)? not found", re.I),
+     "A required tool (ffmpeg/rsync) is missing. Try: brew install ffmpeg rsync"),
     (re.compile(r"Permission denied|Operation not permitted", re.I),
      "Permission denied. Give the app Full Disk Access / Removable Volumes access in System Settings"),
-    (re.compile(r"(ffmpeg|rsync|sox)[^\n]*(command not found|not installed|No such file)", re.I),
-     "A required tool (ffmpeg/rsync) is missing. Try: brew install ffmpeg rsync"),
+    # Not a bare "SD card": sync.sh prints "Step 1: Copy from SD card" on every run.
+    (re.compile(r"Input/output error|Device not configured|Source not found", re.I),
+     "SD card unreadable or removed mid-sync. Re-insert it and sync again"),
 ]
 
 
@@ -217,9 +219,10 @@ class MixerSync(rumps.App):
         pending = self.title == PENDING
         error, summary = None, None
         try:
-            with subprocess.Popen(
+            # stderr goes to a file: an unread pipe would block the script once it filled up.
+            with tempfile.TemporaryFile("w+") as errors, subprocess.Popen(
                 [str(CLEAN), "-j", "4", "--delete", "--stdin-confirm"], text=True,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
                 env={**ENV, "PYTHONUNBUFFERED": "1"},
             ) as proc:
                 answered = False
@@ -227,13 +230,10 @@ class MixerSync(rumps.App):
                     line = ANSI.sub("", raw).strip()
                     m = CLEAN_RESULT.search(line)
                     if m and not answered:
-                        answered = True
                         files, tracks, size = m.groups()
-                        if tracks == "0":  # nothing verified: the script exits by itself
-                            proc.stdin.write("no\n")
-                            proc.stdin.close()
-                            answered, summary = False, None
+                        if tracks == "0":  # nothing verified: the script exits without asking
                             continue
+                        answered = True
                         summary = (tracks, size)
                         self.status.title = f"Waiting for confirmation ({size})"
                         ok = confirm("Clean raw files",
@@ -250,14 +250,13 @@ class MixerSync(rumps.App):
                         prog = re.search(r"\[(\d+)/(\d+)\]", line)
                         if prog:
                             self.status.title = f"Verifying raw files ({prog.group(1)}/{prog.group(2)})…"
-                err = proc.stderr.read().strip()
                 code = proc.wait()
+                errors.seek(0)
+                err = errors.read().strip()
             if not answered and code == 0:
                 self.status.title = "No raw files to clean"
                 notify("Mixer Sync", "No raw files are verified as safely cleanable")
-            elif code != 0 and answered and summary is not None:
-                error = (err.splitlines() or ["clean_raw.py failed"])[-1]
-            elif code != 0 and not answered:
+            elif code != 0 and (summary or not answered):  # not a "Cancel", which also exits 1
                 error = (err.splitlines() or ["clean_raw.py failed"])[-1]
             elif summary:
                 tracks, size = summary
